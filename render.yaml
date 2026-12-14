@@ -1,0 +1,31 @@
+# Render Blueprint — ফ্রি Web Service (কার্ড লাগে না)
+services:
+  - type: web
+    name: cyber-shr-ai-trader
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    # 1 worker: background trading loop যেন একটাই চলে
+    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 120
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.3"
+      - key: MAIN_ENABLED
+        value: "false"        # আসল টাকা বন্ধ; চালু করতে নিজে true করতে হবে
+      - key: ADMIN_TOKEN
+        sync: false           # Render ড্যাশবোর্ডে নিজে গোপন টোকেন বসাবে
+      - key: BINANCE_API_KEY
+        sync: false           # শুধু MAIN চালু করলে লাগবে; কোডে কখনো নয়
+      - key: BINANCE_API_SECRET
+        sync: false
+      - key: MAX_ORDER_USDT
+        value: "10"
+      - key: TP_PCT
+        value: "3"
+      - key: SL_PCT
+        value: "2"
+      - key: DAILY_LOSS_LIMIT_USDT
+        value: "20"
+      - key: SCAN_INTERVAL_SEC
+        value: "60"
