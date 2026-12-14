@@ -81,8 +81,21 @@ state = {
     "last_error": None,
     "scan_started_at": None,
     "scanning": False,
+    "coins_done": 0,
+    "coins_total": len(COINS),
+    "watchdog_count": 0,
+    "last_watchdog_at": None,
     "recent_trades": [],
 }
+# Scan scheduling guards (monotonic clock; not in snapshot).
+# Render free can freeze/throttle the background thread between requests,
+# so HTTP requests also trigger scans (see maybe_trigger_scan).
+SCAN_DEADLINE_SEC = 25
+SCAN_TRIGGER_MIN_INTERVAL_SEC = 50
+SCAN_WATCHDOG_SEC = 90
+_scan_generation = 0          # bumped on claim & watchdog; stale scans abort
+_scan_started_mono = None
+_last_scan_started_mono = None
 learning_log = deque(maxlen=500)   # in-memory; file copy is ephemeral on Render free
 _snapshot = copy.deepcopy(state)  # atomically replaced; /status & /health read this, never lock
 
@@ -357,35 +370,129 @@ def _fetch_and_analyse(symbol):
     return symbol, analyse(symbol, closes), None
 
 
-def scan_once():
+def _watchdog_locked(now_mono):
+    """Call with lock held. If a scan has been 'scanning' > SCAN_WATCHDOG_SEC,
+    assume its thread is frozen/stuck: invalidate it (generation bump, so if
+    it ever resumes it aborts before applying results/orders), clear the
+    flag and allow a retrigger. Returns True if watchdog fired."""
+    global _scan_generation, _scan_started_mono
+    if not state["scanning"] or _scan_started_mono is None:
+        return False
+    if now_mono - _scan_started_mono <= SCAN_WATCHDOG_SEC:
+        return False
+    _scan_generation += 1
+    _scan_started_mono = None
+    state["scanning"] = False
+    state["last_error"] = "scan timeout watchdog: আগের স্ক্যান আটকে ছিল, নতুন স্ক্যান চালু হচ্ছে"
+    state["watchdog_count"] = state.get("watchdog_count", 0) + 1
+    state["last_watchdog_at"] = datetime.now(timezone.utc).isoformat()
+    _publish_locked()
+    return True
+
+
+def _claim_scan_locked(now_mono):
+    """Call with lock held. Claim the single scan slot if allowed.
+    Returns generation id, or None if a scan is running / too soon."""
+    global _scan_generation, _scan_started_mono, _last_scan_started_mono
+    _watchdog_locked(now_mono)
+    if state["scanning"]:
+        return None
+    if (_last_scan_started_mono is not None
+            and now_mono - _last_scan_started_mono <= SCAN_TRIGGER_MIN_INTERVAL_SEC):
+        return None
+    _scan_generation += 1
+    _scan_started_mono = now_mono
+    _last_scan_started_mono = now_mono
+    state["scan_started_at"] = datetime.now(timezone.utc).isoformat()
+    state["scanning"] = True
+    state["coins_done"] = 0
+    state["coins_total"] = len(COINS)
+    _publish_locked()
+    return _scan_generation
+
+
+def maybe_trigger_scan(source="http"):
+    """Request-driven scan trigger (health/dashboard/status/background).
+
+    Render free may freeze the background thread between requests, so any
+    incoming request can start a scan in a fresh daemon thread — guarded so
+    only one scan runs at a time and at most one start per
+    SCAN_TRIGGER_MIN_INTERVAL_SEC. A scan stuck > SCAN_WATCHDOG_SEC is
+    invalidated by the watchdog first, then retriggered here.
+    Returns True if a new scan thread was started."""
     with lock:
-        state["scan_started_at"] = datetime.now(timezone.utc).isoformat()
-        state["scanning"] = True
-        _publish_locked()
-    # 1) Fetch OUTSIDE lock, hard 25s deadline. Never wait on hung workers:
-    #    old code used `with ThreadPoolExecutor` whose exit shutdown(wait=True)
-    #    blocked forever if DNS/connect hung, so scan_count stayed 0.
+        gen = _claim_scan_locked(time.monotonic())
+    if gen is None:
+        return False
+    threading.Thread(target=_scan_worker, args=(gen,),
+                     daemon=True, name=f"trader-scan-{gen}").start()
+    return True
+
+
+def _scan_worker(gen):
+    global _scan_started_mono
+    try:
+        _scan_once_claimed(gen)
+    except Exception as exc:  # never leave scanning=True behind
+        with lock:
+            if gen == _scan_generation and state["scanning"]:
+                state["scanning"] = False
+                _scan_started_mono = None
+                state["last_error"] = f"scan error: {exc}"
+                _publish_locked()
+        log_learning("scan_error", f"স্ক্যানে ত্রুটি: {exc}")
+
+
+def scan_once():
+    """Synchronous scan (direct callers/tests). Same guards as HTTP trigger,
+    except it runs in the calling thread. Returns True if a scan ran."""
+    with lock:
+        gen = _claim_scan_locked(time.monotonic())
+    if gen is None:
+        return False
+    _scan_worker(gen)
+    return True
+
+
+def _scan_once_claimed(gen):
+    global _scan_started_mono
+    # 1) Fetch OUTSIDE lock, hard deadline, progress published per coin.
     results, errors, seen = [], 0, set()
+    deadline = time.monotonic() + SCAN_DEADLINE_SEC
     pool = ThreadPoolExecutor(max_workers=10)
     futures = {pool.submit(_fetch_and_analyse, sym): sym for sym in COINS}
     try:
-        for fut in as_completed(futures, timeout=25):
+        remaining = max(0.1, deadline - time.monotonic())
+        for fut in as_completed(futures, timeout=remaining):
+            if time.monotonic() > deadline:
+                break
             symbol = futures[fut]; seen.add(symbol)
             try:
                 results.append(fut.result(timeout=1))
             except Exception as exc:
                 errors += 1
                 results.append((symbol, None, str(exc)[:200]))
+            with lock:  # publish progress so a hang point is visible
+                if gen == _scan_generation:
+                    state["coins_done"] = len(seen)
+                    _publish_locked()
     except FuturesTimeout:
-        for symbol in COINS:
-            if symbol not in seen:
-                errors += 1
-                results.append((symbol, None, "timeout: Binance ডেটা 25s-এ আসেনি"))
+        pass
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
-    # 2) Brief lock: update state, collect order intents. No network here.
+    for symbol in COINS:
+        if symbol not in seen:
+            errors += 1
+            results.append((symbol, None, f"timeout: Binance ডেটা {SCAN_DEADLINE_SEC}s-এ আসেনি"))
+    # 2) Brief lock: apply results only if still the current generation.
+    #    A watchdog-invalidated (previously stuck) scan aborts here, before
+    #    any state change or order, so it cannot duplicate the new scan.
     close_intents, open_intents = [], []
     with lock:
+        if gen != _scan_generation:
+            log_learning("scan_stale_abort",
+                         "আটকে থাকা পুরনো স্ক্যান বাতিল — নতুন স্ক্যানই কার্যকর")
+            return
         _roll_day()
         for symbol, sig, err in results:
             if err:
@@ -414,9 +521,9 @@ def scan_once():
         state["last_scan_at"] = datetime.now(timezone.utc).isoformat()
         state["scan_count"] += 1
         state["scanning"] = False
-        if errors and errors < len(COINS):
-            pass  # last_error already set per-coin above
-        elif not errors:
+        state["coins_done"] = len(COINS)
+        _scan_started_mono = None
+        if not errors:
             state["last_error"] = None
         _publish_locked()
     if errors == len(COINS):
@@ -430,7 +537,7 @@ def background_loop():
     log_learning("start", f"সার্ভার চালু — মোড {state['mode']}, {len(COINS)} কয়েন স্ক্যান হবে")
     while True:
         try:
-            scan_once()
+            maybe_trigger_scan("background")
         except Exception as exc:  # loop must never die
             with lock:
                 state["last_error"] = str(exc)
@@ -438,18 +545,25 @@ def background_loop():
         time.sleep(SCAN_INTERVAL)
 
 
-threading.Thread(target=background_loop, daemon=True, name="trader-loop").start()
+if not _env_bool("TRADER_DISABLE_BACKGROUND", False):  # tests only; Render leaves unset
+    threading.Thread(target=background_loop, daemon=True, name="trader-loop").start()
 
 # ----------------------------- HTTP API -----------------------------
 @app.get("/health")
 def health():
-    snap = _snapshot  # no lock: never blocks, even mid-scan
+    maybe_trigger_scan("health")  # keep-awake ping also drives scanning
+    snap = _snapshot
     return jsonify({"ok": True, "status_bn": "সার্ভার চলছে", "mode": snap["mode"],
-                    "last_scan_at": snap["last_scan_at"]})
+                    "last_scan_at": snap["last_scan_at"],
+                    "scan_count": snap["scan_count"],
+                    "scanning": snap.get("scanning", False),
+                    "coins_done": snap.get("coins_done", 0),
+                    "coins_total": snap.get("coins_total", len(COINS))})
 
 
 @app.get("/")
 def index():
+    maybe_trigger_scan("dashboard")
     snap = _snapshot
     e = _html.escape
     def fmt(v):
@@ -487,7 +601,7 @@ table{{width:100%;border-collapse:collapse;margin:8px 0 20px}}td,th{{border:1px 
 h1{{font-size:20px}}h2{{font-size:16px;color:#69f0ae}}.card{{background:#132017;padding:12px;border-radius:10px}}</style></head>
 <body><h1>🤖 CYBER SHR AI Trader — সার্ভার</h1>
 <div class="card"><p><b>মোড:</b> {mode_bn} &nbsp; <b>অবস্থা:</b> {'বন্ধ (Emergency Stop)' if snap['emergency_stopped'] else 'চলছে'}</p>
-<p><b>স্ক্যান:</b> {snap['scan_count']} বার &nbsp; <b>শেষ স্ক্যান:</b> {fmt(snap['last_scan_at'])}</p>
+<p><b>স্ক্যান:</b> {snap['scan_count']} বার &nbsp; <b>শেষ স্ক্যান:</b> {fmt(snap['last_scan_at'])} &nbsp; <b>অগ্রগতি:</b> {snap.get('coins_done',0)}/{snap.get('coins_total',20)} কয়েন{' (স্ক্যান চলছে…)' if snap.get('scanning') else ''}</p>
 <p><b>আজকের লাভ/ক্ষতি:</b> {snap['day_pnl']:+.2f} USDT &nbsp; <b>বন্ধ ট্রেড:</b> {snap['trades_closed']}</p>{err}</div>
 <h2>📈 খোলা পজিশন (যা কিনে রেখেছে)</h2>
 <table><tr><th>কয়েন</th><th>কেনা দাম</th><th>এখনকার দাম</th><th>লাভ/ক্ষতি $</th><th>খরচ $</th></tr>{pos_rows}</table>
@@ -502,6 +616,7 @@ h1{{font-size:20px}}h2{{font-size:16px;color:#69f0ae}}.card{{background:#132017;
 
 @app.get("/status")
 def status():
+    maybe_trigger_scan("status")
     snap = _snapshot
     if True:  # snapshot read, no lock
         positions = []
@@ -532,6 +647,10 @@ def status():
             "recent_trades": list(reversed(snap.get("recent_trades", []))),
             "scan_started_at": snap.get("scan_started_at"),
             "scanning": snap.get("scanning", False),
+            "coins_done": snap.get("coins_done", 0),
+            "coins_total": snap.get("coins_total", len(COINS)),
+            "watchdog_count": snap.get("watchdog_count", 0),
+            "last_watchdog_at": snap.get("last_watchdog_at"),
             "top_signals": best,
             "settings": {"max_order_usdt": MAX_ORDER_USDT, "tp_pct": TP_PCT, "sl_pct": SL_PCT,
                          "min_confidence": MIN_CONFIDENCE, "interval": INTERVAL},
