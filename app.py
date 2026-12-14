@@ -14,8 +14,9 @@ import hmac
 import json
 import os
 import copy
+import html as _html
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeout
 import time
 import urllib.parse
 from collections import deque
@@ -78,6 +79,9 @@ state = {
     "trades_closed": 0,
     "trades_won": 0,
     "last_error": None,
+    "scan_started_at": None,
+    "scanning": False,
+    "recent_trades": [],
 }
 learning_log = deque(maxlen=500)   # in-memory; file copy is ephemeral on Render free
 _snapshot = copy.deepcopy(state)  # atomically replaced; /status & /health read this, never lock
@@ -187,14 +191,22 @@ def analyse(symbol, closes):
 
 
 # ----------------------------- Binance -----------------------------
+_PUBLIC_FALLBACKS = [PUBLIC_BASE, "https://api.binance.com", "https://api1.binance.com"]
+
 def fetch_closes(symbol):
-    r = requests.get(
-        f"{PUBLIC_BASE}/api/v3/klines",
-        params={"symbol": symbol, "interval": INTERVAL, "limit": 100},
-        timeout=5,
-    )
-    r.raise_for_status()
-    return [float(k[4]) for k in r.json()]
+    last_exc = None
+    for base in dict.fromkeys(_PUBLIC_FALLBACKS):
+        try:
+            r = requests.get(
+                f"{base}/api/v3/klines",
+                params={"symbol": symbol, "interval": INTERVAL, "limit": 100},
+                timeout=(3, 5),  # (connect, read) — DNS/connect cannot hang forever
+            )
+            r.raise_for_status()
+            return [float(k[4]) for k in r.json()]
+        except Exception as exc:
+            last_exc = exc
+    raise last_exc
 
 
 def signed_request(method, path, params):
@@ -205,7 +217,7 @@ def signed_request(method, path, params):
     signature = hmac.new(API_SECRET.encode(), query.encode(), hashlib.sha256).hexdigest()
     r = requests.request(
         method, f"{SIGNED_BASE}{path}?{query}&signature={signature}",
-        headers={"X-MBX-APIKEY": API_KEY}, timeout=5,
+        headers={"X-MBX-APIKEY": API_KEY}, timeout=(3, 5),
     )
     r.raise_for_status()
     return r.json()
@@ -244,6 +256,11 @@ def _finalize_close(pos, price, reason_bn):
     state["trades_closed"] += 1
     if pnl > 0:
         state["trades_won"] += 1
+    state["recent_trades"] = (state.get("recent_trades", []) + [{
+        "symbol": symbol, "entry_price": pos["entry_price"], "exit_price": price,
+        "pnl_usdt": round(pnl, 4), "reason_bn": reason_bn, "mode": pos["mode"],
+        "closed_at": datetime.now(timezone.utc).isoformat(),
+    }])[-50:]
     log_learning(
         "close", f"{symbol} বন্ধ ({reason_bn}) — লাভ/ক্ষতি {pnl:+.2f} USDT",
         {"symbol": symbol, "entry": pos["entry_price"], "exit": price, "pnl": pnl, "mode": pos["mode"]},
@@ -341,16 +358,31 @@ def _fetch_and_analyse(symbol):
 
 
 def scan_once():
-    # 1) Fetch + analyse all coins OUTSIDE the lock, in parallel (5s timeout each).
-    results, errors = [], 0
-    with ThreadPoolExecutor(max_workers=10) as pool:
-        futures = {pool.submit(_fetch_and_analyse, sym): sym for sym in COINS}
-        for fut, symbol in futures.items():
+    with lock:
+        state["scan_started_at"] = datetime.now(timezone.utc).isoformat()
+        state["scanning"] = True
+        _publish_locked()
+    # 1) Fetch OUTSIDE lock, hard 25s deadline. Never wait on hung workers:
+    #    old code used `with ThreadPoolExecutor` whose exit shutdown(wait=True)
+    #    blocked forever if DNS/connect hung, so scan_count stayed 0.
+    results, errors, seen = [], 0, set()
+    pool = ThreadPoolExecutor(max_workers=10)
+    futures = {pool.submit(_fetch_and_analyse, sym): sym for sym in COINS}
+    try:
+        for fut in as_completed(futures, timeout=25):
+            symbol = futures[fut]; seen.add(symbol)
             try:
-                results.append(fut.result(timeout=10))
+                results.append(fut.result(timeout=1))
             except Exception as exc:
                 errors += 1
-                results.append((symbol, None, str(exc)))
+                results.append((symbol, None, str(exc)[:200]))
+    except FuturesTimeout:
+        for symbol in COINS:
+            if symbol not in seen:
+                errors += 1
+                results.append((symbol, None, "timeout: Binance ডেটা 25s-এ আসেনি"))
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     # 2) Brief lock: update state, collect order intents. No network here.
     close_intents, open_intents = [], []
     with lock:
@@ -381,6 +413,11 @@ def scan_once():
                     open_intents.append(intent)
         state["last_scan_at"] = datetime.now(timezone.utc).isoformat()
         state["scan_count"] += 1
+        state["scanning"] = False
+        if errors and errors < len(COINS):
+            pass  # last_error already set per-coin above
+        elif not errors:
+            state["last_error"] = None
         _publish_locked()
     if errors == len(COINS):
         log_learning("scan_failed", "সব কয়েনের ডেটা আনা ব্যর্থ — নেটওয়ার্ক/Binance পরীক্ষা করুন")
@@ -413,12 +450,54 @@ def health():
 
 @app.get("/")
 def index():
-    return jsonify({
-        "name": "CYBER SHR 1K — AI Trader Server",
-        "message_bn": "সার্ভার চলছে। বিস্তারিত দেখতে /status খুলুন।",
-        "mode": _snapshot["mode"],
-        "warning_bn": "লাভের কোনো গ্যারান্টি নেই। ডিফল্ট DEMO।",
-    })
+    snap = _snapshot
+    e = _html.escape
+    def fmt(v):
+        return "-" if v is None else e(str(v))
+    pos_rows = ""
+    for pos in snap["positions"].values():
+        cur = snap["signals"].get(pos["symbol"], {}).get("price", pos["entry_price"])
+        pnl = (cur - pos["entry_price"]) * pos["qty"]
+        color = "#0a0" if pnl >= 0 else "#c00"
+        pos_rows += (f"<tr><td>{e(pos['symbol'])}</td><td>{pos['entry_price']:.6g}</td>"
+                     f"<td>{cur:.6g}</td><td style='color:{color}'><b>{pnl:+.2f}</b></td>"
+                     f"<td>{pos['cost_usdt']:.2f}</td></tr>")
+    if not pos_rows:
+        pos_rows = "<tr><td colspan='5'>এখন কোনো খোলা পজিশন নেই — সার্ভার সুযোগ খুঁজছে</td></tr>"
+    sig_rows = ""
+    for sig in sorted(snap["signals"].values(), key=lambda x: x["score"], reverse=True)[:5]:
+        act = {"BUY": "🟢 কেনার সিগন্যাল", "SELL": "🔴 বিক্রির সিগন্যাল"}.get(sig["action"], "⚪ অপেক্ষা")
+        sig_rows += f"<tr><td>{e(sig['symbol'])}</td><td>{act}</td><td>{sig['confidence_pct']:.0f}%</td><td>{sig['price']:.6g}</td></tr>"
+    if not sig_rows:
+        sig_rows = "<tr><td colspan='4'>প্রথম স্ক্যান চলছে… একটু অপেক্ষা করুন</td></tr>"
+    trade_rows = ""
+    for t in reversed(snap.get("recent_trades", [])[-10:]):
+        color = "#0a0" if t["pnl_usdt"] >= 0 else "#c00"
+        trade_rows += (f"<tr><td>{e(t['symbol'])}</td><td>{t['entry_price']:.6g} → {t['exit_price']:.6g}</td>"
+                       f"<td style='color:{color}'><b>{t['pnl_usdt']:+.2f}</b></td><td>{e(t['reason_bn'])}</td></tr>")
+    if not trade_rows:
+        trade_rows = "<tr><td colspan='4'>এখনো কোনো ট্রেড বন্ধ হয়নি</td></tr>"
+    mode_bn = "🔴 আসল টাকা (MAIN)" if snap["mode"] == "MAIN" else "🟡 ডেমো (কাগুজে টাকা)"
+    err = f"<p style='color:#c00'>⚠️ শেষ error: {e(str(snap['last_error']))}</p>" if snap["last_error"] else ""
+    body = f"""<!doctype html><html lang="bn"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="30"><title>CYBER SHR AI Trader</title>
+<style>body{{font-family:sans-serif;margin:12px;background:#0b0f0c;color:#e8f5e9}}
+table{{width:100%;border-collapse:collapse;margin:8px 0 20px}}td,th{{border:1px solid #2e4a35;padding:7px;text-align:left}}
+h1{{font-size:20px}}h2{{font-size:16px;color:#69f0ae}}.card{{background:#132017;padding:12px;border-radius:10px}}</style></head>
+<body><h1>🤖 CYBER SHR AI Trader — সার্ভার</h1>
+<div class="card"><p><b>মোড:</b> {mode_bn} &nbsp; <b>অবস্থা:</b> {'বন্ধ (Emergency Stop)' if snap['emergency_stopped'] else 'চলছে'}</p>
+<p><b>স্ক্যান:</b> {snap['scan_count']} বার &nbsp; <b>শেষ স্ক্যান:</b> {fmt(snap['last_scan_at'])}</p>
+<p><b>আজকের লাভ/ক্ষতি:</b> {snap['day_pnl']:+.2f} USDT &nbsp; <b>বন্ধ ট্রেড:</b> {snap['trades_closed']}</p>{err}</div>
+<h2>📈 খোলা পজিশন (যা কিনে রেখেছে)</h2>
+<table><tr><th>কয়েন</th><th>কেনা দাম</th><th>এখনকার দাম</th><th>লাভ/ক্ষতি $</th><th>খরচ $</th></tr>{pos_rows}</table>
+<h2>🎯 সেরা সিগন্যাল</h2>
+<table><tr><th>কয়েন</th><th>সিগন্যাল</th><th>আত্মবিশ্বাস</th><th>দাম</th></tr>{sig_rows}</table>
+<h2>🧾 বন্ধ হওয়া ট্রেড (বিক্রি)</h2>
+<table><tr><th>কয়েন</th><th>কেনা → বিক্রি</th><th>লাভ/ক্ষতি $</th><th>কারণ</th></tr>{trade_rows}</table>
+<p>পেজটি প্রতি ৩০ সেকেন্ডে নিজে আপডেট হয়। ফোনের অ্যাপে MAIN চালু করার দরকার নেই — এখানেই দেখা যাবে সার্ভার কী কিনছে/বেচছে। লাভের কোনো গ্যারান্টি নেই।</p>
+</body></html>"""
+    return body, 200, {"Content-Type": "text/html; charset=utf-8"}
 
 
 @app.get("/status")
@@ -450,6 +529,9 @@ def status():
             "win_rate_pct": round(100 * snap["trades_won"] / closed, 1) if closed else None,
             "trades_closed": closed,
             "open_positions": positions,
+            "recent_trades": list(reversed(snap.get("recent_trades", []))),
+            "scan_started_at": snap.get("scan_started_at"),
+            "scanning": snap.get("scanning", False),
             "top_signals": best,
             "settings": {"max_order_usdt": MAX_ORDER_USDT, "tp_pct": TP_PCT, "sl_pct": SL_PCT,
                          "min_confidence": MIN_CONFIDENCE, "interval": INTERVAL},
