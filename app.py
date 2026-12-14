@@ -19,6 +19,10 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeout
 import time
 import urllib.parse
+import urllib.request
+import urllib.error
+import socket
+import sys
 from collections import deque
 from datetime import datetime, timezone
 
@@ -86,6 +90,8 @@ state = {
     "watchdog_count": 0,
     "last_watchdog_at": None,
     "recent_trades": [],
+    "data_source": None,
+    "last_diag_at": None,
 }
 # Scan scheduling guards (monotonic clock; not in snapshot).
 # Render free can freeze/throttle the background thread between requests,
@@ -206,20 +212,104 @@ def analyse(symbol, closes):
 # ----------------------------- Binance -----------------------------
 _PUBLIC_FALLBACKS = [PUBLIC_BASE, "https://api.binance.com", "https://api1.binance.com"]
 
-def fetch_closes(symbol):
-    last_exc = None
-    for base in dict.fromkeys(_PUBLIC_FALLBACKS):
+# CoinGecko ids for the 20 symbols (free public API, no key).
+COINGECKO_IDS = {
+    "BTCUSDT": "bitcoin", "ETHUSDT": "ethereum", "BNBUSDT": "binancecoin",
+    "SOLUSDT": "solana", "XRPUSDT": "ripple", "DOGEUSDT": "dogecoin",
+    "ADAUSDT": "cardano", "AVAXUSDT": "avalanche-2", "LINKUSDT": "chainlink",
+    "POLUSDT": "polygon-ecosystem-token", "DOTUSDT": "polkadot",
+    "LTCUSDT": "litecoin", "NEARUSDT": "near", "UNIUSDT": "uniswap",
+    "ATOMUSDT": "cosmos", "ETCUSDT": "ethereum-classic", "XLMUSDT": "stellar",
+    "INJUSDT": "injective-protocol", "SUIUSDT": "sui", "ARBUSDT": "arbitrum",
+}
+COINGECKO_BASE = "https://api.coingecko.com/api/v3"
+
+
+def _run_with_join_timeout(fn, timeout_sec):
+    """Run fn() in a daemon thread; abandon it after timeout_sec.
+
+    requests/urllib timeouts do NOT cover DNS resolution (getaddrinfo can
+    hang indefinitely), and a hung thread cannot be killed in Python.
+    Abandoning a daemon thread is the only hard bound: the caller always
+    returns within timeout_sec. Abandoned threads are daemon + few (one
+    per attempt) and die with the process / when the socket finally errors.
+    Returns (True, value) or (False, exception_or_TimeoutError)."""
+    box = {}
+    def _target():
         try:
-            r = requests.get(
-                f"{base}/api/v3/klines",
-                params={"symbol": symbol, "interval": INTERVAL, "limit": 100},
-                timeout=(3, 5),  # (connect, read) — DNS/connect cannot hang forever
-            )
-            r.raise_for_status()
-            return [float(k[4]) for k in r.json()]
+            box["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001 - reported to caller
+            box["error"] = exc
+    t = threading.Thread(target=_target, daemon=True)
+    t.start()
+    t.join(max(0.1, timeout_sec))
+    if t.is_alive():
+        return False, TimeoutError(f"hard timeout {timeout_sec:.0f}s (DNS/connect hang?)")
+    if "error" in box:
+        return False, box["error"]
+    return True, box.get("value")
+
+
+def _http_get_json(url, timeout_sec=4):
+    """GET JSON via urllib with socket timeout, hard-bounded by join timeout."""
+    def _get():
+        req = urllib.request.Request(url, headers={"User-Agent": "cyber-shr-trader/1.0",
+                                                    "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout_sec) as r:
+            return r.status, json.loads(r.read().decode("utf-8", "replace"))
+    ok, val = _run_with_join_timeout(_get, timeout_sec + 1.5)
+    if not ok:
+        raise val
+    return val  # (status, parsed_json)
+
+
+def _binance_closes(symbol, budget_sec):
+    last_exc = None
+    deadline = time.monotonic() + budget_sec
+    for base in dict.fromkeys(_PUBLIC_FALLBACKS):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.5:
+            break
+        url = (f"{base}/api/v3/klines?symbol={symbol}"
+               f"&interval={INTERVAL}&limit=100")
+        try:
+            _status, data = _http_get_json(url, timeout_sec=min(3, remaining))
+            return [float(k[4]) for k in data]
         except Exception as exc:
             last_exc = exc
-    raise last_exc
+    raise last_exc or TimeoutError("Binance fetch budget exhausted")
+
+
+def _coingecko_ohlc_closes(symbol, budget_sec):
+    cid = COINGECKO_IDS[symbol]
+    url = f"{COINGECKO_BASE}/coins/{cid}/ohlc?vs_currency=usd&days=1"
+    _status, data = _http_get_json(url, timeout_sec=min(5, max(1, budget_sec)))
+    # [[ts_ms, open, high, low, close], ...] ~30-min candles for 1 day
+    return [float(row[4]) for row in data]
+
+
+def _coingecko_sparkline_all(budget_sec):
+    """One-call fallback if OHLC rate-limits (429): 7d hourly sparkline."""
+    ids = ",".join(COINGECKO_IDS[s] for s in COINS)
+    url = (f"{COINGECKO_BASE}/coins/markets?vs_currency=usd&ids={ids}"
+           f"&sparkline=true&per_page=50&page=1")
+    _status, data = _http_get_json(url, timeout_sec=min(8, max(1, budget_sec)))
+    by_id = {row.get("id"): row for row in data if isinstance(row, dict)}
+    out = {}
+    for sym in COINS:
+        row = by_id.get(COINGECKO_IDS[sym]) or {}
+        prices = ((row.get("sparkline_in_7d") or {}).get("price") or [])
+        if len(prices) >= 35:
+            out[sym] = [float(p) for p in prices]
+    return out
+
+
+def fetch_closes(symbol, budget_sec=8):
+    """Back-compat single-symbol fetch (Binance, then CoinGecko OHLC)."""
+    try:
+        return _binance_closes(symbol, budget_sec)
+    except Exception:
+        return _coingecko_ohlc_closes(symbol, budget_sec)
 
 
 def signed_request(method, path, params):
@@ -363,11 +453,86 @@ def _execute_opens(intents):
         )
 
 
-def _fetch_and_analyse(symbol):
-    closes = fetch_closes(symbol)  # 5s timeout, no lock held
-    if len(closes) < 35:
-        return symbol, None, None
-    return symbol, analyse(symbol, closes), None
+FETCH_DEADLINE_SEC = 20  # total budget for all 20 coins
+
+def _fetch_all(gen):
+    """Fetch all coins inside a hard 20s deadline, progress per coin.
+
+    Runs in the HTTP request thread (see maybe_trigger_scan): on Render
+    free a spawned scan thread may get no CPU between requests (observed
+    coins_done=0 forever, watchdog retriggers froze too), but the request
+    thread is guaranteed CPU while handling the request. Inside it, a
+    small pool parallelises fetches; every attempt is join-timeout
+    bounded (DNS hang included), and collection stops at the deadline.
+    Binance first; coins Binance cannot deliver fall back to CoinGecko
+    OHLC, then one-call CoinGecko sparkline if OHLC rate-limits.
+    Returns (results, errors, data_source)."""
+    deadline = time.monotonic() + FETCH_DEADLINE_SEC
+    by_symbol, done = {}, 0
+    source = "binance"
+    def _progress():
+        with lock:
+            if gen == _scan_generation:
+                state["coins_done"] = done
+                state["data_source"] = source
+                _publish_locked()
+    def _collect(fetch_fn, symbols, phase_deadline, workers):
+        nonlocal done
+        pool = ThreadPoolExecutor(max_workers=workers)
+        futs = {pool.submit(fetch_fn, sym): sym for sym in symbols}
+        try:
+            for fut in as_completed(futs, timeout=max(0.1, phase_deadline - time.monotonic())):
+                sym = futs[fut]
+                try:
+                    closes = fut.result(timeout=0.5)
+                    if closes and len(closes) >= 35:
+                        by_symbol[sym] = (sym, analyse(sym, closes), None)
+                    elif closes:
+                        by_symbol[sym] = (sym, None, None)
+                    else:
+                        by_symbol[sym] = (sym, None, "empty data")
+                except Exception as exc:
+                    by_symbol[sym] = (sym, None, str(exc)[:200])
+                done = len(by_symbol); _progress()
+        except FuturesTimeout:
+            pass
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+    # Phase 1: Binance, up to 12s
+    _collect(lambda sym: _binance_closes(sym, 6), COINS,
+             min(deadline, time.monotonic() + 12), workers=10)
+    missing = [s for s in COINS if s not in by_symbol or by_symbol[s][2]]
+    # Phase 2: CoinGecko OHLC for whatever Binance missed
+    if missing and time.monotonic() < deadline - 1:
+        source = "coingecko-ohlc" if len(missing) == len(COINS) else "binance+coingecko"
+        for sym in missing:
+            by_symbol.pop(sym, None)
+        done = len(by_symbol); _progress()
+        _collect(lambda sym: _coingecko_ohlc_closes(sym, 6), missing,
+                 deadline - 2, workers=5)
+        missing = [s for s in COINS if s not in by_symbol or by_symbol[s][2]]
+    # Phase 3: one-call sparkline if still missing (e.g. OHLC 429)
+    if missing and time.monotonic() < deadline - 0.5:
+        try:
+            all_closes = _coingecko_sparkline_all(deadline - time.monotonic())
+            if all_closes:
+                source = "coingecko-sparkline" if len(missing) == len(COINS) else "binance+coingecko"
+                for sym in missing:
+                    c = all_closes.get(sym)
+                    if c:
+                        by_symbol[sym] = (sym, analyse(sym, c), None)
+        except Exception:
+            pass
+    results, errors = [], 0
+    for sym in COINS:
+        row = by_symbol.get(sym, (sym, None, "timeout: 20s deadline-এ ডেটা আসেনি"))
+        if row[2]:
+            errors += 1
+        results.append(row)
+    done = len(COINS); _progress()
+    if errors == len(COINS):
+        source = "none"
+    return results, errors, source
 
 
 def _watchdog_locked(now_mono):
@@ -424,8 +589,12 @@ def maybe_trigger_scan(source="http"):
         gen = _claim_scan_locked(time.monotonic())
     if gen is None:
         return False
-    threading.Thread(target=_scan_worker, args=(gen,),
-                     daemon=True, name=f"trader-scan-{gen}").start()
+    # Run INLINE in the calling (HTTP request / background) thread.
+    # A spawned thread may get no CPU on Render free between requests
+    # (observed: coins_done=0 forever, watchdog retriggers also froze).
+    # The claiming request waits at most ~FETCH_DEADLINE_SEC + order time;
+    # concurrent requests are not blocked (claim guard) and read snapshot.
+    _scan_worker(gen)
     return True
 
 
@@ -456,34 +625,8 @@ def scan_once():
 
 def _scan_once_claimed(gen):
     global _scan_started_mono
-    # 1) Fetch OUTSIDE lock, hard deadline, progress published per coin.
-    results, errors, seen = [], 0, set()
-    deadline = time.monotonic() + SCAN_DEADLINE_SEC
-    pool = ThreadPoolExecutor(max_workers=10)
-    futures = {pool.submit(_fetch_and_analyse, sym): sym for sym in COINS}
-    try:
-        remaining = max(0.1, deadline - time.monotonic())
-        for fut in as_completed(futures, timeout=remaining):
-            if time.monotonic() > deadline:
-                break
-            symbol = futures[fut]; seen.add(symbol)
-            try:
-                results.append(fut.result(timeout=1))
-            except Exception as exc:
-                errors += 1
-                results.append((symbol, None, str(exc)[:200]))
-            with lock:  # publish progress so a hang point is visible
-                if gen == _scan_generation:
-                    state["coins_done"] = len(seen)
-                    _publish_locked()
-    except FuturesTimeout:
-        pass
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
-    for symbol in COINS:
-        if symbol not in seen:
-            errors += 1
-            results.append((symbol, None, f"timeout: Binance ডেটা {SCAN_DEADLINE_SEC}s-এ আসেনি"))
+    # 1) Fetch OUTSIDE lock: sequential, 20s deadline, CoinGecko fallback.
+    results, errors, data_source = _fetch_all(gen)
     # 2) Brief lock: apply results only if still the current generation.
     #    A watchdog-invalidated (previously stuck) scan aborts here, before
     #    any state change or order, so it cannot duplicate the new scan.
@@ -522,6 +665,7 @@ def _scan_once_claimed(gen):
         state["scan_count"] += 1
         state["scanning"] = False
         state["coins_done"] = len(COINS)
+        state["data_source"] = data_source
         _scan_started_mono = None
         if not errors:
             state["last_error"] = None
@@ -558,7 +702,8 @@ def health():
                     "scan_count": snap["scan_count"],
                     "scanning": snap.get("scanning", False),
                     "coins_done": snap.get("coins_done", 0),
-                    "coins_total": snap.get("coins_total", len(COINS))})
+                    "coins_total": snap.get("coins_total", len(COINS)),
+                    "data_source": snap.get("data_source")})
 
 
 @app.get("/")
@@ -601,7 +746,7 @@ table{{width:100%;border-collapse:collapse;margin:8px 0 20px}}td,th{{border:1px 
 h1{{font-size:20px}}h2{{font-size:16px;color:#69f0ae}}.card{{background:#132017;padding:12px;border-radius:10px}}</style></head>
 <body><h1>🤖 CYBER SHR AI Trader — সার্ভার</h1>
 <div class="card"><p><b>মোড:</b> {mode_bn} &nbsp; <b>অবস্থা:</b> {'বন্ধ (Emergency Stop)' if snap['emergency_stopped'] else 'চলছে'}</p>
-<p><b>স্ক্যান:</b> {snap['scan_count']} বার &nbsp; <b>শেষ স্ক্যান:</b> {fmt(snap['last_scan_at'])} &nbsp; <b>অগ্রগতি:</b> {snap.get('coins_done',0)}/{snap.get('coins_total',20)} কয়েন{' (স্ক্যান চলছে…)' if snap.get('scanning') else ''}</p>
+<p><b>স্ক্যান:</b> {snap['scan_count']} বার &nbsp; <b>শেষ স্ক্যান:</b> {fmt(snap['last_scan_at'])} &nbsp; <b>অগ্রগতি:</b> {snap.get('coins_done',0)}/{snap.get('coins_total',20)} কয়েন{' (স্ক্যান চলছে…)' if snap.get('scanning') else ''} &nbsp; <b>ডেটা:</b> {fmt(snap.get('data_source'))}</p>
 <p><b>আজকের লাভ/ক্ষতি:</b> {snap['day_pnl']:+.2f} USDT &nbsp; <b>বন্ধ ট্রেড:</b> {snap['trades_closed']}</p>{err}</div>
 <h2>📈 খোলা পজিশন (যা কিনে রেখেছে)</h2>
 <table><tr><th>কয়েন</th><th>কেনা দাম</th><th>এখনকার দাম</th><th>লাভ/ক্ষতি $</th><th>খরচ $</th></tr>{pos_rows}</table>
@@ -651,6 +796,7 @@ def status():
             "coins_total": snap.get("coins_total", len(COINS)),
             "watchdog_count": snap.get("watchdog_count", 0),
             "last_watchdog_at": snap.get("last_watchdog_at"),
+            "data_source": snap.get("data_source"),
             "top_signals": best,
             "settings": {"max_order_usdt": MAX_ORDER_USDT, "tp_pct": TP_PCT, "sl_pct": SL_PCT,
                          "min_confidence": MIN_CONFIDENCE, "interval": INTERVAL},
@@ -658,6 +804,59 @@ def status():
             "note_bn": "Render ফ্রি ডিস্ক অস্থায়ী — restart হলে শেখার লগ/DEMO ব্যালেন্স রিসেট হতে পারে।",
         })
 
+
+
+@app.get("/diag")
+def diag():
+    """Network diagnosis, no secrets, does NOT trigger a scan.
+    Each probe is hard-bounded by a join timeout (DNS included), so this
+    endpoint itself cannot hang: worst case ~15s if everything hangs."""
+    hosts = ["data-api.binance.vision", "api.binance.com",
+             "api.coingecko.com", "example.com"]
+    urls = {
+        "binance_vision_klines": "https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=15m&limit=5",
+        "binance_api_klines": "https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=15m&limit=5",
+        "coingecko_ping": "https://api.coingecko.com/api/v3/ping",
+        "example_https": "https://example.com/",
+    }
+    out = {"time": datetime.now(timezone.utc).isoformat(),
+           "python": sys.version.split()[0], "mode": _snapshot["mode"],
+           "scan_count": _snapshot["scan_count"],
+           "scanning": _snapshot.get("scanning"),
+           "coins_done": _snapshot.get("coins_done"),
+           "data_source": _snapshot.get("data_source"),
+           "watchdog_count": _snapshot.get("watchdog_count"),
+           "last_error": _snapshot.get("last_error"),
+           "dns": {}, "https": {}}
+    for host in hosts:
+        t0 = time.monotonic()
+        ok, val = _run_with_join_timeout(
+            lambda h=host: socket.getaddrinfo(h, 443, proto=socket.IPPROTO_TCP), 3)
+        ms = round((time.monotonic() - t0) * 1000)
+        if ok:
+            ips = sorted({row[4][0] for row in val})
+            out["dns"][host] = {"ok": True, "ms": ms, "ips": ips[:4]}
+        else:
+            out["dns"][host] = {"ok": False, "ms": ms, "error": str(val)[:200]}
+    for name, url in urls.items():
+        t0 = time.monotonic()
+        def _probe(u=url):
+            req = urllib.request.Request(u, headers={"User-Agent": "cyber-shr-trader-diag/1.0"})
+            with urllib.request.urlopen(req, timeout=4) as r:
+                body = r.read(512)
+                return r.status, len(body)
+        ok, val = _run_with_join_timeout(_probe, 5.5)
+        ms = round((time.monotonic() - t0) * 1000)
+        if ok:
+            out["https"][name] = {"ok": True, "ms": ms, "status": val[0]}
+        else:
+            code = getattr(val, "code", None)  # HTTPError still proves reachability
+            out["https"][name] = {"ok": False, "ms": ms, "status": code,
+                                  "error": str(val)[:200]}
+    with lock:
+        state["last_diag_at"] = out["time"]
+        _publish_locked()
+    return jsonify(out)
 
 @app.get("/signals")
 def signals():
